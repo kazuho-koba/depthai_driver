@@ -31,6 +31,19 @@ VIOの不調を、画像特徴不足だけでなく、左右画像・IMUの時�
 露光、USB接続状態、host側の遅延から区別できるようにします。診断topicは
 `pm_bag_global_localization.launch.py`のrosbag対象に含まれます。
 
+## RGB-D画像の配信
+
+RGBとdepthの画像トピックはRELIABLE、KEEP_LAST、履歴10で配信します。RGBを基準に、
+デバイスの撮影時刻が最も近い未使用のdepthを対応付けます。許容時刻差はmonoの1周期
+（既定20 Hzでは50 ms）です。比較に必要な後続depthがまだ届いていない場合は、RGBを
+次のpollまで保留します。複数枚が一度に到着した場合も、対応したペアを撮影時刻順に配信します。
+
+保留履歴は各10枚です。片側が途絶えた場合やDepthAIのキューを超えて滞留した場合は、
+画像が欠落することがあります。周期診断を有効にすると、`queue_color`の
+`count`でpollごとのRGB受信枚数、`discarded`で照合条件または履歴上限で破棄した
+RGB枚数を確認できます。DepthAIキューに入る前の欠落やキューの上書きは、
+配信済み画像のsequence診断と照合してください。
+
 ## RGB-D CameraInfo
 
 RGB-D画像には、次のCameraInfoも出力します。
@@ -130,9 +143,15 @@ CSVをcloseできた場合だけ`<CSV名>.complete.json`を作り、`saved_rows`
 
 `oakd_vio_rgbd_node` の `timestamp_mode` は既定 `host_clock`（新方式）です。
 `host_clock` では最初のデータの処理待ちを時計オフセットへ混入させず、
-現在の `dai.Clock.now()` の前後でROS時計を読み、最短の読み取り時間幅の組を採用します。
-対応付けは起動中固定です。実行中にシステム時計・ROS時計がジャンプする場合や
-`use_sim_time` のカメラ実機運用は、この方式の検証対象外です。
+ROS時計の読み取りを `dai.Clock.now()` の前後の読み取りで挟み、9組から最短幅の
+組を採用します。初期化後は、ホスト同期済みの取得時刻に共通の整数nsオフセットを足します。
+
+Jetson/LinuxではDepthAIのホスト時計は単調時計を使います。chronyがslewで時計の
+進む速さを補正すると、OS時計と単調時計の両方に反映されるため、固定オフセットの
+ままOAKのROS時刻へ換算できます。起動時にOS時刻を直接設定する場合は、OAKの
+時計換算を初期化する前に行ってください。収録中にOS時刻を直接設定すると、2つの
+時計の差が変わり、OAKの変換結果はその変更に追随しません。
+`use_sim_time` で実機カメラを動かす構成は未検証です。
 
 全モノクロ・RGB・depth・OAK IMUは1つのmapperを共有します。CameraInfoは対応画像の
 Headerをコピーし、confidence/disparityは同じsequenceのdepth Headerをコピーします。
@@ -175,4 +194,6 @@ clock_monitor_max_abs_delta_ns等です。delta正は現在のROS−DepthAI差�
 範囲不良時はdeltaをNoneとして保存し、測定の遅れを時計異常と断定しません。
 5msは暫定警告値であり、VO精度・同期精度の許容値として実証したものではありません。
 DepthAI内部のdevice→host同期誤差、5秒未満で発生して復帰した時計ジャンプは検出できない場合があります。
-既存mission/debug bagはdevice_infoを記録するため、追加topicやbag一覧変更は不要です。
+通常のmission bagには `/oak/diagnostics/device_info` が入ります。GNSS補正を併用した
+試行では `/pm/clock/discipline` と照合し、OAKの `clock_offset_delta_ns` が
+安定しているか確認してください。時計差監視はGNSSに対する絶対時刻の精度を測るものではありません。

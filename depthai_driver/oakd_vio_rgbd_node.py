@@ -28,6 +28,7 @@ from builtin_interfaces.msg import Time
 from std_msgs.msg import String
 from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy, DurabilityPolicy
 from depthai_driver.confidence_recording import configuration_dict, snapshot
+from depthai_driver.rgbd_pairing import RgbdPairing
 from depthai_driver.clock_mapping import ClockMapping, ClockMonitor, timedelta_ns
 
 
@@ -75,8 +76,6 @@ class OakdVioRgbdNode(Node):
         # host到着順で組み合わせて片側のUSB/host scheduling遅延を隠さない。
         self.pending_left = {}
         self.pending_right = {}
-        self.latest_color = None
-        self.latest_depth = None
 
         self.vio_frame_count = 0
         self.last_sequence = {}
@@ -102,6 +101,10 @@ class OakdVioRgbdNode(Node):
         self.declare_parameter("rgb_optical_frame", "rgb_camera_optical_frame")
         mono_fps = float(self.get_parameter("mono_fps").value)
         rgb_fps = float(self.get_parameter("rgb_fps").value)
+        # 奥行きはmono周期で生成される。1周期以内でRGBに最も近い画像を選ぶ。
+        self.rgbd_pairing = RgbdPairing(
+            round(1e9 / mono_fps), self.RGBD_OUTPUT_QUEUE_SIZE
+        )
         imu_fps = int(self.get_parameter("imu_fps").value)
         self.rgb_optical_frame = str(
             self.get_parameter("rgb_optical_frame").value
@@ -529,7 +532,7 @@ class OakdVioRgbdNode(Node):
             self.timing.add('poll', start, time.perf_counter()-start)
 
     def _poll(self):
-        """各host queueを取得し、stereo全ペア・最新RGB-D・IMUを既存規約で配信する。"""
+        """各host queueを取得し、stereo全ペアとIMUを配信し、RGBとdepthを撮影時刻で照合する。"""
         if self.publish_depth_confidence:
             # 診断出力は既存depthと同じdevice sequenceだけpublishする。到着順の違いで
             # depthのpublishを待たせず、小さな上限付きcacheで後着packetを照合する。
@@ -559,16 +562,6 @@ class OakdVioRgbdNode(Node):
 
         color_frames = self.q_color.tryGetAll()
         depth_frames = self.q_depth.tryGetAll()
-        if self.timing is not None:
-            # これはhost取得batch内のlatest-only省略数で、device内部dropではない。
-            for name, frames in (('queue_color', color_frames), ('queue_depth', depth_frames)):
-                if frames:
-                    self.timing.add(name, time.perf_counter(), 0, len(frames), max(0, len(frames)-1))
-        if color_frames:
-            self.latest_color = color_frames[-1]
-        if depth_frames:
-            self.latest_depth = depth_frames[-1]
-
         # -------------------------
         # Publish stereo mono pair for VIO
         # -------------------------
@@ -579,12 +572,6 @@ class OakdVioRgbdNode(Node):
                 self.pending_left.pop(sequence_num),
                 self.pending_right.pop(sequence_num),
             )
-
-        # -------------------------
-        # Publish RGB-D at decimated rate
-        # -------------------------
-        if color_frames:
-            self.publish_latest_rgbd()
 
         # --- IMU ---
         for imu_packets in self.q_imu.tryGetAll():
@@ -702,27 +689,31 @@ class OakdVioRgbdNode(Node):
                 metadata.status = [status]
                 self.pub_imu_metadata.publish(metadata)
 
-    def publish_latest_rgbd(self):
-        """
-        Publish the most recent RGB and depth frames.
-        The freq of publishment belongs with freq of RGB image
-        """
+        # 遅延後のRGB-Dの一括配信に先立ち、VIOのIMUキューを処理する。
+        pairs, skipped_color = self.rgbd_pairing.add(color_frames, depth_frames)
+        if self.timing is not None:
+            now = time.perf_counter()
+            if color_frames or skipped_color:
+                self.timing.add('queue_color', now, 0, len(color_frames), skipped_color)
+            if depth_frames:
+                self.timing.add('queue_depth', now, 0, len(depth_frames))
+        for color_packet, depth_packet in pairs:
+            self.publish_rgbd(color_packet, depth_packet)
 
-        if self.latest_color is None or self.latest_depth is None:
-            return
-
-        color_frame = self.latest_color.getCvFrame()
+    def publish_rgbd(self, color_packet, depth_packet):
+        """対応付けた画像を、各画像固有の撮影時刻とCameraInfoで配信する。"""
+        color_frame = color_packet.getCvFrame()
         color_msg = self.bridge.cv2_to_imgmsg(color_frame, encoding="bgr8")
         color_msg.header.stamp = self.dai_time_to_ros_msg(
-            self.latest_color.getTimestamp()
+            color_packet.getTimestamp()
         )
         color_msg.header.frame_id = self.rgb_optical_frame
 
-        depth_frame = self.latest_depth.getFrame()
-        # StereoDepth depth output is usually uint16 depth in millimeters.
+        depth_frame = depth_packet.getFrame()
+        # StereoDepthの奥行きはmm単位のuint16で配信する。
         depth_msg = self.bridge.cv2_to_imgmsg(depth_frame, encoding="16UC1")
         depth_msg.header.stamp = self.dai_time_to_ros_msg(
-            self.latest_depth.getTimestamp()
+            depth_packet.getTimestamp()
         )
         depth_msg.header.frame_id = self.rgb_optical_frame
 
@@ -734,19 +725,16 @@ class OakdVioRgbdNode(Node):
         self.depth_camera_info.header.stamp = depth_msg.header.stamp
         self.pub_depth_info.publish(self.depth_camera_info)
         self.pub_color_metadata.publish(self.make_frame_metadata(
-            self.latest_color, "color", color_msg.header
+            color_packet, "color", color_msg.header
         ))
         self.pub_depth_metadata.publish(self.make_frame_metadata(
-            self.latest_depth, "depth", depth_msg.header
+            depth_packet, "depth", depth_msg.header
         ))
         if self.publish_depth_confidence:
-            self.diagnostic_depth_headers[self.latest_depth.getSequenceNum()] = depth_msg.header
+            self.diagnostic_depth_headers[depth_packet.getSequenceNum()] = depth_msg.header
             while len(self.diagnostic_depth_headers) > 20:
                 self.diagnostic_depth_headers.pop(min(self.diagnostic_depth_headers))
             self.publish_depth_diagnostics()
-
-        self.latest_color = None
-        self.latest_depth = None
 
     def publish_stereo_snapshot(self):
         """後から開始したmission recorderにも校正・設定が届くよう低頻度で再配信する。"""

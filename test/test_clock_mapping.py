@@ -24,6 +24,20 @@ def test_minimum_bracket_selected():
     assert mapper.reference_span_ns == 20
 
 
+def test_common_clock_slew_propagates_without_remapping():
+    # Linuxのslewで単調時計とROSシステム時計がともに進む場合を模擬する。
+    # 初回から100秒後の10ms補正が、固定オフセットでも画像のstampに伝わる。
+    host = [1_000_000_000]
+    offset = 1_700_000_000_000_000_000
+    mapper = ClockMapping('host_clock', lambda: host[0] + offset, lambda: host[0])
+    assert mapper.convert(host[0]) == host[0] + offset
+    nominal = host[0] + 100_000_000_000
+    host[0] = nominal + 10_000_000
+    assert mapper.convert(host[0]) == nominal + offset + 10_000_000
+    assert mapper.offset_ns == offset
+    assert ClockMonitor(mapper, 5_000_000, 1_000_000).check()['clock_monitor_state'] == 'OK'
+
+
 def test_invalid_mode():
     with pytest.raises(ValueError):
         ClockMapping('typo', lambda: 0, lambda: 0)
